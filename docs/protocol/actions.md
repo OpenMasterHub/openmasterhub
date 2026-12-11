@@ -119,6 +119,8 @@ M4315 key `0..14`. `data_base64` is a standard-base64 JPEG. The known button tra
 
 M4315 module screen, or the M0064 dial screen. Same JPEG payload as `set_button_image`, without `control`. The M4315 HID command `0x35` (Display Picture On Screen) is still incomplete in the reverse-engineered notes, so that model is accepted at the API only. The dial screen is 240×240. The JPEG is fitted inside that square before the write, keeping its shape. A file that is not a decodable JPEG is not written.
 
+`overlay` is optional and defaults to `false`. It matters only on the dial while a background from `tools/dial-bg` is playing. An overlay image is drawn on every background frame, and its pixels darker than the background's `key_lo` let the background show through. Any other image waits under the background and is shown when the background is turned off. The latest `set_screen_image` replaces the previous one, overlay or not.
+
 ```json
 {
   "v": 1,

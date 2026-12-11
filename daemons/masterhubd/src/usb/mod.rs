@@ -4,6 +4,7 @@
 //! `cooltek-sdk-probe/docs/MasterHUB/modules/`.
 
 mod dial;
+mod dial_bg;
 mod m0;
 mod m4315;
 mod set_idle;
@@ -12,16 +13,15 @@ mod site;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice};
 
 use crate::hub::Hub;
 use crate::protocol::{CommandSink, ControlTarget, ModuleModel, OutputCommand};
 
-use dial::{
-    dial_input, encode_screen, screen_jpeg, software_mode_feature as dial_software_mode, DialInput,
-};
+use dial::{dial_input, encode_screen, software_mode_feature as dial_software_mode, DialInput};
+use dial_bg::{BackgroundSlot, DialImage, DialPlayer};
 use m0::{
     base_knob_rotated_payload, base_knob_state_payload, encode_led, input_payload, input_report,
     knob_control, knob_led_index, knob_rotated_payload, knob_state_payload, led_index_all,
@@ -122,7 +122,7 @@ impl BacklightQueue {
 }
 
 struct ScreenQueue {
-    latest: Mutex<Option<Vec<u8>>>,
+    latest: Mutex<Option<DialImage>>,
 }
 
 impl ScreenQueue {
@@ -132,11 +132,11 @@ impl ScreenQueue {
         }
     }
 
-    fn store(&self, jpeg: Vec<u8>) {
-        *self.latest.lock().expect("screen queue") = Some(jpeg);
+    fn store(&self, image: DialImage) {
+        *self.latest.lock().expect("screen queue") = Some(image);
     }
 
-    fn take(&self) -> Option<Vec<u8>> {
+    fn take(&self) -> Option<DialImage> {
         self.latest.lock().expect("screen queue").take()
     }
 
@@ -152,6 +152,7 @@ pub struct UsbSink {
     slider_leds: Arc<LedQueue>,
     base_leds: Arc<LedQueue>,
     dial_screen: Arc<ScreenQueue>,
+    dial_background: Arc<BackgroundSlot>,
 }
 
 impl UsbSink {
@@ -163,6 +164,7 @@ impl UsbSink {
             slider_leds: Arc::new(LedQueue::new()),
             base_leds: Arc::new(LedQueue::new()),
             dial_screen: Arc::new(ScreenQueue::new()),
+            dial_background: Arc::new(BackgroundSlot::new()),
         })
     }
 }
@@ -220,6 +222,11 @@ pub fn prepare() -> (Arc<UsbSink>, impl FnOnce(Arc<Hub>)) {
             &start_sink,
             serve_dial,
         );
+        let slot = Arc::clone(&start_sink.dial_background);
+        thread::Builder::new()
+            .name("dial-background".to_string())
+            .spawn(move || dial_bg::watch(slot))
+            .expect("spawn dial-background");
     };
     (sink, start)
 }
@@ -324,8 +331,15 @@ impl CommandSink for UsbSink {
             {
                 self.backlight.store(*brightness);
             }
-            OutputCommand::ScreenImage { module, jpeg } if module.model == ModuleModel::M0064 => {
-                self.dial_screen.store(jpeg.clone());
+            OutputCommand::ScreenImage {
+                module,
+                jpeg,
+                overlay,
+            } if module.model == ModuleModel::M0064 => {
+                self.dial_screen.store(DialImage {
+                    jpeg: jpeg.clone(),
+                    overlay: *overlay,
+                });
             }
             OutputCommand::LedMode {
                 module,
@@ -637,18 +651,28 @@ fn serve_dial(
     eprintln!("masterhubd: 1xDial connected");
     let mut pressed = false;
     let mut seen = Vec::new();
-    // The queue keeps only the newest JPEG. A frame already being written is
-    // finished, then that newest JPEG is the next frame, so a burst does not
-    // play back every intermediate picture.
+    // The queue keeps only the newest screen image, and the player decides
+    // what is due: that image, or the next background frame. A frame already
+    // being written is finished first, so a burst does not play back every
+    // intermediate picture.
+    let mut player = DialPlayer::new();
     let mut screen: Option<DialScreen> = None;
-    let mut shown: Option<Vec<u8>> = None;
     let mut buf = [0u8; READ_LEN];
+    let longest = Duration::from_millis(READ_TIMEOUT_MS as u64);
     loop {
         if screen.is_none() {
-            screen = next_screen(&sink.dial_screen, &mut shown);
+            if let Some(image) = sink.dial_screen.take() {
+                player.set_picture(image);
+            }
+            player.set_background(sink.dial_background.current());
+            screen = player
+                .next(Instant::now())
+                .map(|jpeg| encode_screen(&jpeg))
+                .filter(|reports| !reports.is_empty())
+                .map(|reports| DialScreen { reports, next: 0 });
         }
         let wrote = if let Some(current) = screen.as_mut() {
-            // One chunk, then read. A full JPEG is dozens of reports, and
+            // One chunk, then read. A full JPEG is several reports, and
             // writing them all here stalls encoder input for the whole transfer.
             if let Err(err) = write_bytes(device, &current.reports[current.next], "screen") {
                 sink.dial_screen.clear();
@@ -669,27 +693,14 @@ fn serve_dial(
             while let Some(report) = read_report(device, &mut buf, 0)? {
                 emit_dial(hub, &mut pressed, &mut seen, report);
             }
-        } else if let Some(report) = read_report(device, &mut buf, READ_TIMEOUT_MS)? {
-            emit_dial(hub, &mut pressed, &mut seen, report);
+        } else {
+            let wait = player.wait(Instant::now(), longest);
+            let timeout = wait.as_millis().clamp(1, READ_TIMEOUT_MS as u128) as i32;
+            if let Some(report) = read_report(device, &mut buf, timeout)? {
+                emit_dial(hub, &mut pressed, &mut seen, report);
+            }
         }
     }
-}
-
-fn next_screen(queue: &ScreenQueue, shown: &mut Option<Vec<u8>>) -> Option<DialScreen> {
-    let jpeg = queue.take()?;
-    if shown.as_deref() == Some(jpeg.as_slice()) {
-        return None;
-    }
-    let Some(fitted) = screen_jpeg(&jpeg) else {
-        eprintln!("masterhubd: skipping 1xDial screen: jpeg could not be decoded");
-        return None;
-    };
-    let reports = encode_screen(&fitted);
-    if reports.is_empty() {
-        return None;
-    }
-    *shown = Some(jpeg);
-    Some(DialScreen { reports, next: 0 })
 }
 
 fn emit_dial(hub: &Hub, pressed: &mut bool, seen: &mut Vec<[u8; 8]>, report: &[u8]) {
@@ -873,10 +884,12 @@ mod tests {
         sink.accept(&OutputCommand::ScreenImage {
             module: module(ModuleModel::M4315),
             jpeg: vec![0xff, 0xd8, 0x11],
+            overlay: false,
         });
         sink.accept(&OutputCommand::ScreenImage {
             module: module(ModuleModel::M0064),
             jpeg: vec![0xff, 0xd8, 0x22],
+            overlay: true,
         });
         sink.accept(&OutputCommand::LedColor {
             module: module(ModuleModel::M003K),
@@ -918,7 +931,13 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[&3], vec![0xff, 0xd8, 0xff]);
         assert_eq!(sink.backlight.take(), Some(40));
-        assert_eq!(sink.dial_screen.take(), Some(vec![0xff, 0xd8, 0x22]));
+        assert_eq!(
+            sink.dial_screen.take(),
+            Some(DialImage {
+                jpeg: vec![0xff, 0xd8, 0x22],
+                overlay: true,
+            })
+        );
         assert_eq!(
             sink.knob_leds.take(),
             vec![LedCommand::color(1, 9, 8, 7, true)]

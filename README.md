@@ -46,6 +46,21 @@ Unplug the hub, plug it back in, and restart OpenDeck.
 
 **Brightness.** Choose the keypad backlight, the RGB lights, or toggle after press. On a key, choose increase or decrease and a step. The key shows a sun with a plus or a minus. On a knob, the step is how far one detent moves the selected brightness. Toggle after press switches a knob or the dial between keypad and RGB; a key changes the current one and then switches. On the dial, the screen shows a ring and the percent as soon as the action is placed there, and Keypad or RGB after a toggle. Keys, knobs, and the dial share one keypad level and one RGB level, and a dial that is showing that light follows a change from any of them.
 
+## Dial background
+
+The dial screen can loop a still image, a GIF, or a video that fills the whole round screen. OpenDeck draws a dial icon small, inside a wide strip, so this is set from a terminal with `tools/dial-bg` instead. It is in this repository and in the plugin zip. It needs Python 3 with Pillow, and ffmpeg for GIFs and videos.
+
+```sh
+tools/dial-bg set ~/Pictures/loop.gif    # a .gif, .mp4, .webm, .png, .jpg, ...
+tools/dial-bg set clip.mp4 --fps 30      # frames per second; default is the source's own, up to 60
+tools/dial-bg set photo.png --fit contain   # show all of it; the default crops to fill
+tools/dial-bg test                       # numbered animation, to check the frame rate
+tools/dial-bg status
+tools/dial-bg off                        # back to the OpenDeck image
+```
+
+The change shows within two seconds, without restarting OpenDeck. The action on the dial keeps working; only the picture changes. The Brightness ring is drawn over the background, and its black parts show the background through. Other dial images from OpenDeck are hidden until the background is turned off. A source plays for its first 30 seconds unless you pass `--seconds`. Frames are written once, to `~/.local/share/openmasterhub/dial/`, and the ten most recent renders are kept there, so switching back to one is instant. Nothing is written while a background plays.
+
 ## Not supported
 
 - **Slider LEDs.** Moving a slider runs its encoder action. The slider lights are not set from OpenDeck.

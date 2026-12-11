@@ -140,6 +140,8 @@ pub enum OutputCommand {
     ScreenImage {
         module: ModuleRef,
         jpeg: Vec<u8>,
+        /// Draw over a dial background instead of being hidden by it.
+        overlay: bool,
     },
     ButtonColor {
         module: ModuleRef,
@@ -403,6 +405,7 @@ fn parse_command(
             OutputCommand::ScreenImage {
                 module: parsed.module,
                 jpeg,
+                overlay: parsed.overlay,
             }
         }
         "set_button_color" => {
@@ -716,6 +719,8 @@ struct ButtonImagePayload {
 struct ScreenImagePayload {
     module: ModuleRef,
     data_base64: String,
+    #[serde(default)]
+    overlay: bool,
 }
 
 #[derive(Deserialize)]
@@ -925,6 +930,23 @@ mod tests {
                 assert_eq!(jpeg, vec![0xff, 0xd8, 0xff, 0xd9]);
             }
             other => panic!("unexpected {other:?}"),
+        }
+
+        for (extra, expected) in [("", false), (r#","overlay":true"#, true)] {
+            let message = command(
+                "set_screen_image",
+                &format!(
+                    r#"{{"module":{{"model":"M0064","id":"base"}},"data_base64":"{jpeg}"{extra}}}"#
+                ),
+            );
+            let ParsedMessage::Command { command, .. } = parse_client_message(&message).unwrap()
+            else {
+                panic!("expected command");
+            };
+            match command {
+                OutputCommand::ScreenImage { overlay, .. } => assert_eq!(overlay, expected),
+                other => panic!("unexpected {other:?}"),
+            }
         }
 
         let message = command(

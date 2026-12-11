@@ -61,7 +61,7 @@ pub fn screen_jpeg(jpeg: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     Some(std::borrow::Cow::Owned(encoded.into_inner()))
 }
 
-fn fit_on_square(source: &image::DynamicImage, edge: u32) -> image::RgbImage {
+pub fn fit_on_square(source: &image::DynamicImage, edge: u32) -> image::RgbImage {
     let width = source.width().max(1);
     let height = source.height().max(1);
     let (target_w, target_h) = if width >= height {

@@ -155,6 +155,9 @@ cp -R "$root/plugins/opendeck-masterhub/assets" "$stage/assets"
 cp -R "$root/plugins/opendeck-masterhub/propertyInspector" "$stage/propertyInspector"
 mkdir -p "$stage/udev"
 cp "$root/udev/60-openmasterhub.rules" "$stage/udev/60-openmasterhub.rules"
+mkdir -p "$stage/tools"
+cp "$root/tools/dial-bg" "$stage/tools/dial-bg"
+chmod +x "$stage/tools/dial-bg"
 
 if [ -n "${MAC_BIN:-}" ]; then
   mac_bin=$MAC_BIN
