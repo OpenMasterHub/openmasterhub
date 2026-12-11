@@ -18,8 +18,6 @@ const BUTTON_PX: u32 = 72;
 
 /// Output report size for button JPEG transfers (`0x0140`).
 pub const REPORT_LEN: usize = 320;
-/// JPEG bytes per chunk (`REPORT_LEN - 8`).
-pub const CHUNK_MAX: usize = REPORT_LEN - 8;
 
 const INPUT_REPORT_ID: u8 = 0x01;
 const KEY_CHANNEL: u8 = 0x34;
@@ -131,11 +129,17 @@ pub fn button_jpeg_for_device(jpeg: &[u8]) -> Option<Cow<'_, [u8]>> {
     fit_jpeg(jpeg, BUTTON_PX)
 }
 
-/// Split a JPEG into 320-byte `0x02` output reports.
+/// Split a JPEG into `N`-byte `0x02` output reports.
 ///
-/// An empty buffer produces no reports. Chunk index and chunk length are
+/// `N` is the output report size in the module's HID descriptor, report id
+/// included: 320 on the M4315, 1024 on the 1xDial. Each chunk carries
+/// `N - 8` JPEG bytes. An empty buffer produces no reports. Chunk index and chunk length are
 /// little-endian `u16`. The final-chunk flag is `0x01` only on the last report.
-pub(crate) fn encode_jpeg_transfer(command: u8, index: u8, jpeg: &[u8]) -> Vec<[u8; REPORT_LEN]> {
+pub(crate) fn encode_jpeg_transfer<const N: usize>(
+    command: u8,
+    index: u8,
+    jpeg: &[u8],
+) -> Vec<[u8; N]> {
     if jpeg.is_empty() {
         return Vec::new();
     }
@@ -143,9 +147,9 @@ pub(crate) fn encode_jpeg_transfer(command: u8, index: u8, jpeg: &[u8]) -> Vec<[
     let mut offset = 0;
     let mut chunk_index: u16 = 0;
     while offset < jpeg.len() {
-        let chunk_len = (jpeg.len() - offset).min(CHUNK_MAX);
+        let chunk_len = (jpeg.len() - offset).min(N - 8);
         let is_last = offset + chunk_len == jpeg.len();
-        let mut report = [0u8; REPORT_LEN];
+        let mut report = [0u8; N];
         report[0] = IMAGE_REPORT_ID;
         report[1] = command;
         report[2..4].copy_from_slice(&chunk_index.to_le_bytes());

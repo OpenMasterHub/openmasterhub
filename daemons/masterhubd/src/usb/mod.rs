@@ -31,7 +31,7 @@ use m0::{
 use m4315::{
     backlight_feature, button_jpeg_for_device, diff_keys, encode_button_image,
     key_snapshot_from_report, key_state_payload, released_snapshot, software_mode_feature,
-    KeySnapshot, PID as PID_KEYS, REPORT_LEN, VID,
+    KeySnapshot, PID as PID_KEYS, VID,
 };
 
 const READ_LEN: usize = 512;
@@ -620,7 +620,7 @@ fn serve_base(
 
 /// One screen JPEG already split into output reports.
 struct DialScreen {
-    reports: Vec<[u8; REPORT_LEN]>,
+    reports: Vec<[u8; dial::SCREEN_REPORT_LEN]>,
     next: usize,
 }
 
