@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""dial-bg: set a looping background on the 1xDial screen.
+
+    dial-bg set FILE [options]   still image, GIF, or video
+    dial-bg test [options]       numbered test animation, to check the frame rate
+    dial-bg off                  back to the image OpenDeck sends
+    dial-bg status               what is playing
+
+Frames are written once, into renders/ under ~/.local/share/openmasterhub/dial/
+(or $MASTERHUBD_DIAL_BACKGROUND), and meta.json there names the render to play.
+masterhubd notices a new meta.json within two seconds, so a change shows up
+without restarting OpenDeck. The ten most recent renders are kept, so going
+back to one of them renders nothing. Requires Pillow, and ffmpeg for GIF and
+video sources.
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+except ImportError:
+    sys.exit("dial-bg: Pillow is required (pip install pillow)")
+
+EDGE = 240
+RENDER_VERSION = "2"
+# The dial shows 60 fps smoothly; more only costs memory.
+MAX_FPS = 60
+FALLBACK_FPS = 10
+KEEP_RENDERS = 10
+STILL_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
+
+
+def live_dir():
+    """Must match masterhubd's dial_bg::directory()."""
+    override = os.environ.get("MASTERHUBD_DIAL_BACKGROUND")
+    if override:
+        return Path(override)
+    data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(data) / "openmasterhub" / "dial"
+
+
+def renders_dir():
+    return live_dir() / "renders"
+
+
+def on_black(img):
+    """Flatten transparency onto black; the dial has no alpha."""
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        img = img.convert("RGBA")
+        flat = Image.new("RGB", img.size, (0, 0, 0))
+        flat.paste(img, mask=img.getchannel("A"))
+        return flat
+    return img.convert("RGB")
+
+
+def fit(img, mode):
+    """Scale to the 240x240 panel: cover crops to fill, contain letterboxes."""
+    img = on_black(img)
+    if mode == "cover":
+        return ImageOps.fit(img, (EDGE, EDGE), Image.LANCZOS)
+    img = ImageOps.contain(img, (EDGE, EDGE), Image.LANCZOS)
+    canvas = Image.new("RGB", (EDGE, EDGE), (0, 0, 0))
+    canvas.paste(img, ((EDGE - img.width) // 2, (EDGE - img.height) // 2))
+    return canvas
+
+
+def save_frame(img, path, quality):
+    # Baseline 4:4:4 JPEG: the encoding the dial is known to decode.
+    img.save(path, "JPEG", quality=quality, subsampling=0, optimize=False, progressive=False)
+
+
+def font(size):
+    for name in ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf", "Arial.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def render_test(out, args):
+    """A sweep that makes one turn per second, plus the frame number."""
+    count = max(1, round(args.fps * args.seconds))
+    big, small = font(64), font(18)
+    for i in range(count):
+        img = Image.new("RGB", (EDGE, EDGE), (0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((8, 8, EDGE - 9, EDGE - 9), outline=(70, 70, 70), width=6)
+        turn = (i / args.fps) % 1.0
+        d.arc((8, 8, EDGE - 9, EDGE - 9), -90, -90 + 360 * turn, fill=(80, 168, 255), width=6)
+        angle = 2 * math.pi * turn - math.pi / 2
+        x, y = EDGE / 2 + 100 * math.cos(angle), EDGE / 2 + 100 * math.sin(angle)
+        d.ellipse((x - 9, y - 9, x + 9, y + 9), fill=(255, 200, 40))
+        d.text((EDGE / 2, EDGE / 2), str(i), font=big, fill=(255, 255, 255), anchor="mm")
+        d.text((EDGE / 2, EDGE / 2 + 50), f"{args.fps:g} fps", font=small, fill=(160, 160, 160), anchor="mm")
+        save_frame(img, out / f"f{i:05d}.jpg", args.quality)
+    return count, args.fps
+
+
+def source_fps(src):
+    """The source's own frame rate, capped at MAX_FPS. GIF frame delays come
+    out as an average rate, and ffmpeg's fps filter keeps their timing."""
+    if not shutil.which("ffprobe"):
+        return FALLBACK_FPS
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "csv=p=0", str(src)],
+        capture_output=True, text=True)
+    for rate in result.stdout.strip().split(","):
+        num, _, den = rate.partition("/")
+        try:
+            fps = float(num) / float(den or 1)
+        except (ValueError, ZeroDivisionError):
+            continue
+        if fps > 0:
+            return min(MAX_FPS, fps)
+    return FALLBACK_FPS
+
+
+def render_source(src, out, args):
+    if src.suffix.lower() in STILL_EXT:
+        img = ImageOps.exif_transpose(Image.open(src))
+        save_frame(fit(img, args.fit), out / "f00000.jpg", args.quality)
+        return 1, 1.0
+    if not shutil.which("ffmpeg"):
+        sys.exit("dial-bg: ffmpeg is required for GIF and video sources")
+    fps = args.fps or source_fps(src)
+    if args.fit == "cover":
+        scale = f"scale={EDGE}:{EDGE}:force_original_aspect_ratio=increase,crop={EDGE}:{EDGE}"
+    else:
+        scale = f"scale={EDGE}:{EDGE}:force_original_aspect_ratio=decrease"
+    with tempfile.TemporaryDirectory(prefix="dial-bg-") as tmp:
+        cmd = ["ffmpeg", "-v", "error", "-i", str(src)]
+        if args.seconds:
+            cmd += ["-t", str(args.seconds)]
+        cmd += ["-vf", f"fps={fps:g},{scale}", str(Path(tmp) / "f%05d.png")]
+        subprocess.run(cmd, check=True)
+        files = sorted(Path(tmp).glob("f*.png"))
+        if not files:
+            sys.exit(f"dial-bg: ffmpeg produced no frames from {src}")
+        if len(files) > args.max_frames:
+            sys.exit(
+                f"dial-bg: {len(files)} frames is more than {args.max_frames}; "
+                "use a lower --fps or a shorter --seconds")
+        for i, path in enumerate(files):
+            with Image.open(path) as img:
+                save_frame(fit(img, args.fit), out / f"f{i:05d}.jpg", args.quality)
+    return len(files), round(fps, 3)
+
+
+def render(source, args):
+    """Render once into renders/<key>, keyed by source and options. A render
+    that already exists is reused. Returns the dir and whether it is new."""
+    if source is None:
+        identity = ["test"]
+    else:
+        stat = source.stat()
+        identity = [str(source.resolve()), stat.st_size, stat.st_mtime_ns]
+    options = [args.fps, args.seconds, args.fit, args.quality]
+    key = hashlib.sha1(json.dumps([RENDER_VERSION] + identity + options).encode()).hexdigest()[:12]
+    out = renders_dir() / key
+    if (out / "render.json").exists():
+        return out, False
+    # Render beside the final name and rename, so a half-finished render is
+    # never mistaken for a complete one.
+    staging = renders_dir() / f".{key}.tmp"
+    for stale in (staging, out):
+        if stale.exists():
+            shutil.rmtree(stale)
+    staging.mkdir(parents=True)
+    try:
+        count, fps = render_test(staging, args) if source is None else render_source(source, staging, args)
+        (staging / "render.json").write_text(json.dumps({
+            "count": count,
+            "fps": fps,
+            "source": "test pattern" if source is None else source.name,
+        }))
+        staging.rename(out)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return out, True
+
+
+def publish(render_dir, args):
+    """Point meta.json at a render. The frames are not copied; meta.json is
+    replaced atomically, so masterhubd never reads a half-written one."""
+    info = json.loads((render_dir / "render.json").read_text())
+    live = live_dir()
+    meta = {
+        "fps": info["fps"],
+        "count": info["count"],
+        "frames": f"renders/{render_dir.name}",
+        "source": info["source"],
+        "key_lo": args.key_lo,
+        "key_hi": args.key_hi,
+    }
+    tmp = live / ".meta.json.tmp"
+    tmp.write_text(json.dumps(meta))
+    os.replace(tmp, live / "meta.json")
+    prune(keep=render_dir.name)
+    return meta
+
+
+def prune(keep=None):
+    """Keep the newest KEEP_RENDERS renders, and always the one playing."""
+    root = renders_dir()
+    if not root.is_dir():
+        return
+    renders = [entry for entry in root.iterdir()
+               if entry.is_dir() and (entry / "render.json").exists()]
+    renders.sort(key=lambda entry: (entry / "render.json").stat().st_mtime, reverse=True)
+    kept = 0
+    for entry in renders:
+        if entry.name == keep:
+            continue
+        kept += 1
+        if kept >= KEEP_RENDERS:
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def frames(count):
+    return f"{count} frame{'' if count == 1 else 's'}"
+
+
+def cmd_set(args):
+    source = Path(args.file).expanduser()
+    if not source.is_file():
+        sys.exit(f"dial-bg: {source} is not a file")
+    render_dir, fresh = render(source, args)
+    meta = publish(render_dir, args)
+    print(f"dial-bg: {meta['source']}, {frames(meta['count'])} at {meta['fps']:g} fps "
+          f"({'rendered' if fresh else 'already rendered'})")
+
+
+def cmd_test(args):
+    render_dir, _ = render(None, args)
+    meta = publish(render_dir, args)
+    print(f"dial-bg: test pattern, {frames(meta['count'])} at {meta['fps']:g} fps. "
+          "The yellow dot should make one turn per second.")
+
+
+def cmd_off(_args):
+    meta = live_dir() / "meta.json"
+    if meta.exists():
+        meta.unlink()
+        print("dial-bg: off")
+    else:
+        print("dial-bg: already off")
+
+
+def cmd_status(_args):
+    meta = live_dir() / "meta.json"
+    try:
+        info = json.loads(meta.read_text())
+    except (OSError, ValueError):
+        print(f"dial-bg: off ({meta} not present)")
+        return
+    render_dir = meta.parent / info.get("frames", "")
+    print(f"dial-bg: {info.get('source', '?')}, {frames(info.get('count', 0))} at "
+          f"{info.get('fps')} fps, from {render_dir}")
+    if not (render_dir / "f00000.jpg").exists():
+        print("dial-bg: those frames are missing; run dial-bg set again")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="dial-bg", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def render_options(p, seconds, fps, fps_help):
+        p.add_argument("--fps", type=float, default=fps, help=f"frames per second, up to {MAX_FPS} ({fps_help})")
+        p.add_argument("--seconds", type=float, default=seconds,
+                       help=f"use only the first N seconds (default {seconds:g}; 0 = all)")
+        p.add_argument("--fit", choices=["cover", "contain"], default="cover",
+                       help="cover fills the screen and crops; contain shows it all (default cover)")
+        p.add_argument("--quality", type=int, default=85, help="JPEG quality 1-95 (default 85)")
+        p.add_argument("--key-lo", type=int, default=24,
+                       help="overlay pixels darker than this show the background (default 24)")
+        p.add_argument("--key-hi", type=int, default=64,
+                       help="overlay pixels brighter than this cover it (default 64)")
+        p.add_argument("--max-frames", type=int, default=3000, help=argparse.SUPPRESS)
+
+    p_set = sub.add_parser("set", help="use a still image, GIF, or video")
+    p_set.add_argument("file")
+    render_options(p_set, 30, None, "default: the source's own rate")
+    p_set.set_defaults(run=cmd_set)
+
+    p_test = sub.add_parser("test", help="numbered test animation")
+    render_options(p_test, 5, 30, "default 30")
+    p_test.set_defaults(run=cmd_test)
+
+    sub.add_parser("off", help="turn the background off").set_defaults(run=cmd_off)
+    sub.add_parser("status", help="show what is playing").set_defaults(run=cmd_status)
+
+    args = parser.parse_args()
+    if getattr(args, "fps", None) is not None and not 0 < args.fps <= MAX_FPS:
+        sys.exit(f"dial-bg: --fps must be above 0 and at most {MAX_FPS}")
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

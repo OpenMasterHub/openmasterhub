@@ -5,11 +5,18 @@
 //! the encoder reports. The panel is 240×240. Events are published as the
 //! M0064 base knob, which is the big knob in the WebSocket API.
 
-use super::m4315::{encode_jpeg_transfer, REPORT_LEN};
+use super::m4315::encode_jpeg_transfer;
 
 pub const PID: u16 = 0x0206;
 pub const SCREEN_PX: u32 = 240;
-/// Output command on report `0x02`. Same chunk layout as a key image.
+/// Output report `0x02` size, report id included.
+///
+/// The dial's HID descriptor declares 1023 data bytes for report `0x02`
+/// (`96 ff 03 85 02 91 02`), not the keypad's 319. Chunks sized for the keypad
+/// reach the panel as a corrupt JPEG: blocks of color that change with the
+/// picture.
+pub const SCREEN_REPORT_LEN: usize = 1024;
+/// Output command on report `0x02`. Same chunk header as a key image.
 const SCREEN_COMMAND: u8 = 0x45;
 /// Screen slot used for every live frame after the app's first upload.
 const SCREEN_SLOT: u8 = 0x30;
@@ -54,7 +61,7 @@ pub fn screen_jpeg(jpeg: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     Some(std::borrow::Cow::Owned(encoded.into_inner()))
 }
 
-fn fit_on_square(source: &image::DynamicImage, edge: u32) -> image::RgbImage {
+pub fn fit_on_square(source: &image::DynamicImage, edge: u32) -> image::RgbImage {
     let width = source.width().max(1);
     let height = source.height().max(1);
     let (target_w, target_h) = if width >= height {
@@ -70,7 +77,7 @@ fn fit_on_square(source: &image::DynamicImage, edge: u32) -> image::RgbImage {
     canvas
 }
 
-pub fn encode_screen(jpeg: &[u8]) -> Vec<[u8; REPORT_LEN]> {
+pub fn encode_screen(jpeg: &[u8]) -> Vec<[u8; SCREEN_REPORT_LEN]> {
     encode_jpeg_transfer(SCREEN_COMMAND, SCREEN_SLOT, jpeg)
 }
 
@@ -147,6 +154,20 @@ mod tests {
         assert_eq!(reports[0][1], 0x45);
         assert_eq!(reports[0][6], 0x30);
         assert_eq!(reports[0][7], 1);
+    }
+
+    #[test]
+    fn screen_chunks_fill_the_dial_report() {
+        let jpeg: Vec<u8> = (0..1017u32).map(|index| index as u8).collect();
+        let reports = encode_screen(&jpeg);
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].len(), 1024);
+        assert_eq!(u16::from_le_bytes([reports[0][4], reports[0][5]]), 1016);
+        assert_eq!(reports[0][7], 0);
+        assert_eq!(&reports[0][8..], &jpeg[..1016]);
+        assert_eq!(u16::from_le_bytes([reports[1][2], reports[1][3]]), 1);
+        assert_eq!(u16::from_le_bytes([reports[1][4], reports[1][5]]), 1);
+        assert_eq!(reports[1][7], 1);
     }
 
     #[test]

@@ -466,6 +466,7 @@ pub fn brightness_output(settings: &Value, dial_screen: bool, label: Option<&str
     commands
 }
 
+/// The ring is sent as an overlay, so a dial background shows around it.
 pub fn dial_screen_command(level: u8, label: Option<&str>) -> Option<String> {
     let jpeg = dial_feedback::jpeg(level, label)?;
     Some(
@@ -479,6 +480,7 @@ pub fn dial_screen_command(level: u8, label: Option<&str>) -> Option<String> {
                     &base64::engine::general_purpose::STANDARD,
                     jpeg,
                 ),
+                "overlay": true,
             }
         })
         .to_string(),
@@ -1137,6 +1139,7 @@ mod tests {
         let screen: Value = serde_json::from_str(&sent[1]).unwrap();
         assert_eq!(screen["action"], "set_screen_image");
         assert_eq!(screen["payload"]["module"]["model"], "M0064");
+        assert_eq!(screen["payload"]["overlay"], true);
         let jpeg = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             screen["payload"]["data_base64"].as_str().unwrap(),

@@ -69,6 +69,8 @@ export interface SetButtonImagePayload {
 export interface SetScreenImagePayload {
   module: ModuleRef;
   data_base64: string;
+  /** M0064 only: draw over a dial background instead of being hidden by it. */
+  overlay?: boolean;
 }
 
 export interface SetButtonColorPayload {
